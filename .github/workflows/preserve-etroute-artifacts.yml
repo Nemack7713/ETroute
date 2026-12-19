@@ -1,0 +1,116 @@
+name: Preserve pinned ETroute artifacts (draft only)
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type PRESERVE-45042480754 to authorize three downloads and a draft release"
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: etroute-preserve-45042480754
+  cancel-in-progress: false
+jobs:
+  preserve:
+    if: github.repository == 'Nemack7713/ETroute' && github.ref == 'refs/heads/main' && inputs.confirmation == 'PRESERVE-45042480754'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PROMPT_DISABLED: "1"
+    steps:
+      - name: Verify and preserve exact original artifact archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, zipfile
+          REPO = "Nemack7713/ETroute"
+          RUN = 45042480754
+          HEAD = "439697e7f81b5f0e3b167603eb70c2d693c65c34"
+          TAG = "etroute-preserved-45042480754"
+          PINS = (
+              (14762591069, "ETroute-Fixed-Probe-AAR", 525207, "0e10477538bcb9e1731e442a0569b478f34808cdcf8a7bb4447e91be76ce8eb9"),
+              (14762725873, "ETroute-Python-3.14.4-arm64-candidate", 65052607, "adcb7cd44589d4d17fb1e0d06c57c48d085274c5e419e138a3a0c29e113b7ccf"),
+              (14762955286, "ETroute-Typed-AAR-APK", 23347691, "cf9a8b9f4fae2f735be99761d9e25320ca4413fb280e491c4ebb804157a0eef1"),
+          )
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+          def gh(*args, stdout=subprocess.PIPE, timeout=120):
+              return subprocess.run(["gh", *args], check=True, stdout=stdout, timeout=timeout).stdout
+          def api(endpoint):
+              return json.loads(gh("api", "--method", "GET", endpoint))
+          def releases():
+              pages = json.loads(gh("api", "--method", "GET", "--paginate", "--slurp",
+                                    f"repos/{REPO}/releases?per_page=100"))
+              return [item for page in pages for item in page]
+          def verify_metadata(item, pin):
+              aid, name, size, digest = pin
+              run = item.get("workflow_run") or {}
+              require(item.get("id") == aid and item.get("name") == name, "ARTIFACT_IDENTITY_MISMATCH")
+              require(item.get("expired") is False, "ARTIFACT_EXPIRED")
+              require(item.get("size_in_bytes") == size, "ARTIFACT_SIZE_MISMATCH")
+              require(item.get("digest") == "sha256:" + digest, "ARTIFACT_DIGEST_MISMATCH")
+              require(run.get("id") == RUN and run.get("head_sha") == HEAD, "ARTIFACT_PROVENANCE_MISMATCH")
+          def digest(path):
+              with path.open("rb") as source:
+                  return hashlib.file_digest(source, "sha256").hexdigest()
+          def verify_archive(path, size, expected):
+              require(path.stat().st_size == size, "ARCHIVE_SIZE_MISMATCH")
+              require(digest(path) == expected, "ARCHIVE_SHA256_MISMATCH")
+              require(zipfile.is_zipfile(path), "NOT_ZIP")
+          def main():
+              require(os.environ.get("GITHUB_REPOSITORY") == REPO, "REPOSITORY_MISMATCH")
+              run = api(f"repos/{REPO}/actions/runs/{RUN}")
+              require(run.get("head_sha") == HEAD and run.get("conclusion") == "success", "RUN_NOT_VERIFIED")
+              require(not any(r.get("tag_name") == TAG for r in releases()), "RELEASE_EXISTS_REVIEW_MANUALLY")
+              metadata = []
+              for pin in PINS:
+                  item = api(f"repos/{REPO}/actions/artifacts/{pin[0]}")
+                  verify_metadata(item, pin)
+                  metadata.append(item)
+              with tempfile.TemporaryDirectory(prefix="etroute-preserve-", dir=os.environ["RUNNER_TEMP"]) as directory:
+                  root = pathlib.Path(directory)
+                  manifest = {"repository": REPO, "run_id": RUN, "source_commit": HEAD,
+                              "status": "ARCHIVE_PRESERVATION_ONLY_NOT_RUNTIME_ADMISSION", "artifacts": []}
+                  assets = []
+                  for pin, item in zip(PINS, metadata):
+                      aid, name, size, expected = pin
+                      path = root / f"{name}-{aid}.zip"
+                      with path.open("xb") as output:
+                          gh("api", "--method", "GET", f"repos/{REPO}/actions/artifacts/{aid}/zip",
+                             stdout=output, timeout=240)
+                      verify_archive(path, size, expected)
+                      checksum = root / (path.name + ".sha256")
+                      checksum.write_text(f"{expected}  {path.name}\n", encoding="utf-8")
+                      manifest["artifacts"].append({"id": aid, "name": name, "archive": path.name,
+                        "sha256": expected, "size_bytes": size, "created_at": item.get("created_at"),
+                        "expires_at": item.get("expires_at")})
+                      assets.extend((path, checksum))
+                      print(f"ARTIFACT_{aid}=SHA256_VERIFIED", flush=True)
+                  evidence = root / "PRESERVATION_MANIFEST.json"
+                  evidence.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                  assets.append(evidence)
+                  # Never publish or replace an existing release. A partial draft is retained for review.
+                  gh("release", "create", TAG, "--repo", REPO, "--draft", "--target", HEAD,
+                     "--title", "ETroute preserved candidate artifacts (not approved)",
+                     "--notes", "Original Actions archives. Not production-approved. Review licenses, secrets, provenance and compatibility before publishing.")
+                  for asset in assets:
+                      gh("release", "upload", TAG, str(asset), "--repo", REPO, timeout=240)
+                  matches = [r for r in releases() if r.get("tag_name") == TAG]
+                  require(len(matches) == 1 and matches[0].get("draft") is True, "DRAFT_NOT_VERIFIED")
+                  returned = {a["name"]: a for a in matches[0].get("assets", [])}
+                  require(set(returned) == {a.name for a in assets}, "ASSET_SET_MISMATCH")
+                  for asset in assets:
+                      recorded = returned[asset.name]
+                      require(recorded.get("state") == "uploaded" and recorded.get("size") == asset.stat().st_size,
+                              "UPLOAD_SIZE_OR_STATE_MISMATCH")
+                      require(recorded.get("digest") == "sha256:" + digest(asset), "UPLOAD_DIGEST_MISMATCH_OR_UNAVAILABLE")
+                  print("PRESERVATION=VERIFIED_DRAFT_ONLY")
+                  print("PUBLICATION=NOT_PERFORMED")
+          if __name__ == "__main__":
+              main()
+          PY
