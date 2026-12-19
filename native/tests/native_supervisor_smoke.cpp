@@ -23,6 +23,14 @@ std::string read_text(const fs::path& path) {
     };
 }
 
+bool pid_is_zombie(const pid_t pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(stat, line)) return false;
+    const auto close = line.rfind(')');
+    return close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z';
+}
+
 bool pid_is_gone(const pid_t pid) {
     for (int attempt = 0; attempt < 100; ++attempt) {
         if (::kill(pid, 0) != 0 && errno == ESRCH) {
@@ -108,7 +116,7 @@ bool test_timeout(const fs::path& root) {
 
     etroute::PreparedProcess process{
         .executable = "/bin/sh",
-        .argv = {"/bin/sh", "-c", "sleep 5"},
+        .argv = {"/bin/sh", "-c", "exec sleep 5"},
         .envp = {"PATH=/usr/bin:/bin"},
         .working_directory = dir.string(),
         .stdout_path = (dir / "stdout.log").string(),
@@ -171,13 +179,21 @@ bool test_process_tree_cleanup(const fs::path& root) {
     const pid_t leader = static_cast<pid_t>(std::stol(read_text(leader_path)));
     const pid_t child = static_cast<pid_t>(std::stol(read_text(child_path)));
 
-    if (!pid_is_gone(leader) || !pid_is_gone(child)) {
+    const bool leader_gone = pid_is_gone(leader);
+    const bool child_gone = pid_is_gone(child);
+    const bool child_zombie = !child_gone && pid_is_zombie(child);
+    const bool confirmed = result.stage == etroute::SpawnStage::TimeoutKill && child_gone;
+    const bool retained = result.stage == etroute::SpawnStage::CleanupUnconfirmed &&
+                          (child_zombie || child_gone);
+    if (!leader_gone || (!confirmed && !retained)) {
         std::cerr << "process tree cleanup failed"
                   << " leader=" << leader
                   << " child=" << child << '\n';
         return false;
     }
 
+    if (retained) std::cout << "process-group cleanup: UNCERTAIN (barrier retained)\n";
+    else std::cout << "process-group cleanup: CONFIRMED\n";
     return true;
 }
 

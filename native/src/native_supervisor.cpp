@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <thread>
@@ -21,6 +22,12 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Sticky process-local admission barrier. Java/Kotlin must also persist
+// uncertainty before allowing another session (including after process death).
+std::atomic<bool> cleanup_uncertain{false};
+constexpr std::int64_t kReapBoundMs = 1000;
+constexpr std::int64_t kGroupBoundMs = 500;
+
 struct ChildFailure {
     int stage;
     int error;
@@ -30,6 +37,8 @@ enum class ErrorPipeRead {
     ExecSucceeded,
     ChildFailed,
     ReadFailed,
+    Cancelled,
+    TimedOut,
 };
 
 std::int64_t elapsed_ms(const Clock::time_point started) noexcept {
@@ -105,12 +114,38 @@ bool apply_limit(const int resource, const std::uint64_t requested) noexcept {
 ErrorPipeRead read_child_failure(
     const int error_fd,
     ChildFailure& failure,
-    int& read_error
+    int& read_error,
+    const Clock::time_point started,
+    const std::int64_t timeout_ms,
+    const std::function<bool()>& cancelled
 ) noexcept {
     auto* bytes = reinterpret_cast<char*>(&failure);
     std::size_t offset = 0;
 
     while (offset < sizeof(failure)) {
+        if (cancelled && cancelled()) return ErrorPipeRead::Cancelled;
+        const auto elapsed = elapsed_ms(started);
+        if (elapsed >= timeout_ms) return ErrorPipeRead::TimedOut;
+
+        // Poll on every iteration, including after a short read or EINTR.
+        pollfd descriptor{error_fd, POLLIN, 0};
+        const auto interval = static_cast<int>(
+            std::min<std::int64_t>(10, timeout_ms - elapsed)
+        );
+        const int ready = ::poll(&descriptor, 1, interval);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) {
+            read_error = errno;
+            return ErrorPipeRead::ReadFailed;
+        }
+        if (descriptor.revents & POLLNVAL) {
+            read_error = EBADF;
+            return ErrorPipeRead::ReadFailed;
+        }
+
+        // Recheck after poll so readiness never bypasses Stop or the deadline.
+        if (cancelled && cancelled()) return ErrorPipeRead::Cancelled;
+        if (elapsed_ms(started) >= timeout_ms) return ErrorPipeRead::TimedOut;
         const ssize_t count = ::read(
             error_fd,
             bytes + offset,
@@ -130,7 +165,7 @@ ErrorPipeRead read_child_failure(
             return ErrorPipeRead::ReadFailed;
         }
 
-        if (errno == EINTR) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
         }
 
@@ -152,86 +187,101 @@ void decode_wait_status(
 }
 
 bool process_group_exists(const pid_t pid) noexcept {
-    if (::kill(-pid, 0) == 0) return true;
-    return errno == EPERM;
+    return ::kill(-pid, 0) == 0 || errno != ESRCH;
 }
 
-void signal_process_group(const pid_t pid, const int signal) noexcept {
-    if (::kill(-pid, signal) == 0 || errno == ESRCH) return;
+// Never address an individual PID once its ownership has been lost/reaped.
+int signal_process_group(const pid_t pid, const int sig, const bool leader_owned) noexcept {
+    if (::kill(-pid, sig) == 0) return 0;
     const int group_error = errno;
-    if (::kill(pid, signal) == 0 || errno == ESRCH) return;
-    errno = group_error;
+    if (group_error != ESRCH) return group_error;
+    if (!leader_owned) return 0;
+    if (::kill(pid, sig) == 0 || errno == ESRCH) return 0;
+    return errno;
 }
 
-bool reap_leader_nonblocking(
-    const pid_t pid,
-    int& status,
-    bool& status_valid,
-    int& wait_error
+enum class ReapState { Reaped, Pending, Interrupted, Failed };
+
+ReapState reap_once(const pid_t pid, int& status, bool& valid, int& error) noexcept {
+    const pid_t waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited == pid) {
+        valid = true;
+        return ReapState::Reaped;
+    }
+    if (waited == 0) return ReapState::Pending;
+    if (errno == EINTR) return ReapState::Interrupted;
+    error = errno;
+    return ReapState::Failed;
+}
+
+// Each waitpid is nonblocking; EINTR also returns through the deadline check.
+bool reap_bounded(
+    const pid_t pid, const std::int64_t bound_ms,
+    int& status, bool& valid, int& error,
+    const std::function<bool()>& cancelled = {}
 ) noexcept {
+    const auto started = Clock::now();
     while (true) {
-        const pid_t waited = ::waitpid(pid, &status, WNOHANG);
-        if (waited == pid) {
-            status_valid = true;
-            return true;
-        }
-        if (waited == 0) {
-            return false;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        wait_error = errno;
-        return false;
+        if (cancelled && cancelled()) { error = ECANCELED; return false; }
+        const auto elapsed = elapsed_ms(started);
+        if (elapsed >= bound_ms) { error = ETIMEDOUT; return false; }
+        const auto state = reap_once(pid, status, valid, error);
+        if (state == ReapState::Reaped) return true;
+        if (state == ReapState::Failed) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            std::min<std::int64_t>(5, bound_ms - elapsed)));
     }
 }
 
-void terminate_process_group(
-    const pid_t pid,
-    const std::int64_t grace_ms,
-    int& status,
-    bool& status_valid,
-    int& wait_error
+void retain_cleanup_uncertainty(NativeRunResult& result, const int error) noexcept {
+    cleanup_uncertain.store(true, std::memory_order_seq_cst);
+    result.stage = SpawnStage::CleanupUnconfirmed;
+    result.spawn_errno = error != 0 ? error : EBUSY;
+}
+
+// No signal after waitpid reports ECHILD/other ownership uncertainty.
+int terminate_process_group(
+    const pid_t pid, const std::int64_t grace_ms,
+    int& status, bool& valid, const bool force = false
 ) noexcept {
-    signal_process_group(pid, SIGTERM);
-
-    const auto grace_started = Clock::now();
-    while (elapsed_ms(grace_started) < std::max<std::int64_t>(0, grace_ms)) {
-        if (!status_valid) {
-            int local_error = 0;
-            reap_leader_nonblocking(pid, status, status_valid, local_error);
-            if (local_error != 0 && local_error != ECHILD) {
-                wait_error = local_error;
-            }
-        }
-
-        if (status_valid && !process_group_exists(pid)) {
-            return;
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    if (process_group_exists(pid)) {
-        signal_process_group(pid, SIGKILL);
-    }
-
-    if (!status_valid) {
+    int error = 0;
+    // Establish ownership before signaling any numeric PID. An interrupted
+    // ownership check is not proof of loss: retry within the reap bound.
+    if (!valid) {
+        const auto start = Clock::now();
         while (true) {
-            const pid_t waited = ::waitpid(pid, &status, 0);
-            if (waited == pid) {
-                status_valid = true;
-                break;
-            }
-            if (waited < 0 && errno == EINTR) {
-                continue;
-            }
-            if (waited < 0 && errno != ECHILD) {
-                wait_error = errno;
-            }
-            break;
+            const auto state = reap_once(pid, status, valid, error);
+            if (state == ReapState::Failed) return error;
+            if (state != ReapState::Interrupted) break;
+            if (elapsed_ms(start) >= kReapBoundMs) return ETIMEDOUT;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+    if (valid && !process_group_exists(pid)) return 0;
+
+    if (!force) {
+        error = signal_process_group(pid, SIGTERM, !valid);
+        if (error != 0) return error;
+        const auto started = Clock::now();
+        while (elapsed_ms(started) < grace_ms) {
+            if (!valid) {
+                const auto state = reap_once(pid, status, valid, error);
+                if (state == ReapState::Failed) return error;
+            }
+            if (valid && !process_group_exists(pid)) return 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    error = signal_process_group(pid, SIGKILL, !valid);
+    if (error != 0) return error;
+    if (!valid && !reap_bounded(pid, kReapBoundMs, status, valid, error)) return error;
+
+    const auto started = Clock::now();
+    while (process_group_exists(pid) && elapsed_ms(started) < kGroupBoundMs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return process_group_exists(pid) ? EBUSY : 0;
 }
 
 }  // namespace
@@ -245,6 +295,12 @@ NativeRunResult run_process(
 ) noexcept {
     NativeRunResult result{};
     const auto started = Clock::now();
+
+    if (cleanup_uncertain.load(std::memory_order_seq_cst)) {
+        result.stage = SpawnStage::CleanupUnconfirmed;
+        result.spawn_errno = EBUSY;
+        return result;
+    }
 
     if (!is_absolute_path(process.executable) ||
         process.argv.empty() ||
@@ -292,6 +348,33 @@ NativeRunResult run_process(
         result.spawn_errno = errno;
         ::close(stdout_fd);
         ::close(stderr_fd);
+        result.duration_ms = elapsed_ms(started);
+        return result;
+    }
+
+    // Only the parent read end is nonblocking; child failure writes keep
+    // their existing blocking/atomic pipe semantics.
+    const int flags = ::fcntl(error_pipe[0], F_GETFL);
+    if (flags < 0 || ::fcntl(error_pipe[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        result.stage = SpawnStage::ErrorPipe;
+        result.spawn_errno = errno;
+        ::close(error_pipe[0]);
+        ::close(error_pipe[1]);
+        ::close(stdout_fd);
+        ::close(stderr_fd);
+        result.duration_ms = elapsed_ms(started);
+        return result;
+    }
+
+    // Admission linearization: calls admitted before a concurrent quarantine
+    // may finish, but subsequent calls cannot create a new child.
+    if (cleanup_uncertain.load(std::memory_order_seq_cst)) {
+        ::close(error_pipe[0]);
+        ::close(error_pipe[1]);
+        ::close(stdout_fd);
+        ::close(stderr_fd);
+        result.stage = SpawnStage::CleanupUnconfirmed;
+        result.spawn_errno = EBUSY;
         result.duration_ms = elapsed_ms(started);
         return result;
     }
@@ -358,138 +441,80 @@ NativeRunResult run_process(
 
     (void)::setpgid(pid, pid);
 
-    // Cover pre-exec setup too: do not block indefinitely reading the error pipe.
-    while (true) {
-        const bool stop = cancelled && cancelled();
-        if (stop || elapsed_ms(started) >= process.timeout_ms) {
-            result.stage = stop ? SpawnStage::Cancelled : SpawnStage::TimeoutKill;
-            result.timed_out = !stop;
-            int status = 0;
-            bool valid = false;
-            int wait_error = 0;
-            terminate_process_group(pid, process.terminate_grace_ms, status, valid, wait_error);
-            ::close(error_pipe[0]);
-            const auto cleanup_started = Clock::now();
-            while (process_group_exists(pid) && elapsed_ms(cleanup_started) < 500) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (wait_error != 0 || !valid || process_group_exists(pid)) {
-                result.stage = SpawnStage::CleanupUnconfirmed;
-                result.spawn_errno = wait_error != 0 ? wait_error : EBUSY;
-            }
-            decode_wait_status(result, status, valid);
-            result.duration_ms = elapsed_ms(started);
-            return result;
-        }
-        pollfd descriptor{error_pipe[0], POLLIN, 0};
-        const int ready = ::poll(&descriptor, 1, 10);
-        if (ready > 0) break;
-        if (ready < 0 && errno != EINTR) break;
-    }
-
     ChildFailure failure{};
     int pipe_error = 0;
-    const auto pipe_state = read_child_failure(error_pipe[0], failure, pipe_error);
+    const auto pipe_state = read_child_failure(
+        error_pipe[0], failure, pipe_error, started, process.timeout_ms, cancelled
+    );
     ::close(error_pipe[0]);
+
+    int status = 0;
+    bool status_valid = false;
+    auto finish = [&]() noexcept {
+        decode_wait_status(result, status, status_valid);
+        result.duration_ms = elapsed_ms(started);
+        return result;
+    };
+    auto cleanup = [&](const bool force = false) noexcept {
+        const int error = terminate_process_group(
+            pid, process.terminate_grace_ms, status, status_valid, force);
+        if (error != 0 || !status_valid) retain_cleanup_uncertainty(result, error);
+    };
+    auto mark_stop = [&](const bool stop) noexcept {
+        result.stage = stop ? SpawnStage::Cancelled : SpawnStage::TimeoutKill;
+        result.timed_out = !stop;
+        result.spawn_errno = 0;
+    };
+
+    if (pipe_state == ErrorPipeRead::Cancelled || pipe_state == ErrorPipeRead::TimedOut) {
+        mark_stop(pipe_state == ErrorPipeRead::Cancelled);
+        cleanup();
+        return finish();
+    }
 
     if (pipe_state == ErrorPipeRead::ChildFailed) {
         result.stage = static_cast<SpawnStage>(failure.stage);
         result.spawn_errno = failure.error;
-
-        int status = 0;
-        bool status_valid = false;
-        while (true) {
-            const pid_t waited = ::waitpid(pid, &status, 0);
-            if (waited == pid) {
-                status_valid = true;
-                break;
+        int wait_error = 0;
+        const auto remaining = std::max<std::int64_t>(0, process.timeout_ms - elapsed_ms(started));
+        if (!reap_bounded(pid, std::min(kReapBoundMs, remaining),
+                          status, status_valid, wait_error, cancelled)) {
+            if (wait_error != ETIMEDOUT && wait_error != ECANCELED) {
+                retain_cleanup_uncertainty(result, wait_error);
+                return finish();
             }
-            if (waited < 0 && errno == EINTR) continue;
-            if (waited < 0 && result.spawn_errno == 0) {
-                result.spawn_errno = errno;
-                result.stage = SpawnStage::Waitpid;
+            if (wait_error == ECANCELED || elapsed_ms(started) >= process.timeout_ms) {
+                mark_stop(wait_error == ECANCELED);
             }
-            break;
+            cleanup(true);
+        } else if (process_group_exists(pid)) {
+            cleanup(true);
         }
-
-        decode_wait_status(result, status, status_valid);
-        result.duration_ms = elapsed_ms(started);
-        return result;
+        return finish();
     }
 
     if (pipe_state == ErrorPipeRead::ReadFailed) {
         result.stage = SpawnStage::ErrorPipe;
         result.spawn_errno = pipe_error;
-        signal_process_group(pid, SIGKILL);
-
-        int status = 0;
-        bool status_valid = false;
-        while (true) {
-            const pid_t waited = ::waitpid(pid, &status, 0);
-            if (waited == pid) {
-                status_valid = true;
-                break;
-            }
-            if (waited < 0 && errno == EINTR) continue;
-            break;
-        }
-
-        decode_wait_status(result, status, status_valid);
-        result.duration_ms = elapsed_ms(started);
-        return result;
+        cleanup(true);
+        return finish();
     }
 
-    int status = 0;
-    bool status_valid = false;
-
     while (true) {
-        const pid_t waited = ::waitpid(pid, &status, WNOHANG);
-
-        if (waited == pid) {
-            status_valid = true;
-            break;
-        }
-
-        if (waited < 0) {
-            if (errno == EINTR) continue;
-
-            result.stage = SpawnStage::Waitpid;
-            result.spawn_errno = errno;
-
-            int wait_error = 0;
-            terminate_process_group(pid, 0, status, status_valid, wait_error);
-            break;
-        }
-
         const bool stop = cancelled && cancelled();
         if (stop || elapsed_ms(started) >= process.timeout_ms) {
-            result.timed_out = !stop;
-            result.stage = stop ? SpawnStage::Cancelled : SpawnStage::TimeoutKill;
-
-            int wait_error = 0;
-            terminate_process_group(
-                pid,
-                process.terminate_grace_ms,
-                status,
-                status_valid,
-                wait_error
-            );
-
-            const auto cleanup_started = Clock::now();
-            while (process_group_exists(pid) && elapsed_ms(cleanup_started) < 500) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (!status_valid || process_group_exists(pid)) {
-                result.stage = SpawnStage::CleanupUnconfirmed;
-                result.spawn_errno = EBUSY;
-            }
-            if (wait_error != 0 && result.spawn_errno == 0) {
-                result.spawn_errno = wait_error;
-            }
+            mark_stop(stop);
+            cleanup();
             break;
         }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        int error = 0;
+        const auto state = reap_once(pid, status, status_valid, error);
+        if (state == ReapState::Reaped) break;
+        if (state == ReapState::Failed) {
+            retain_cleanup_uncertainty(result, error);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     decode_wait_status(result, status, status_valid);
