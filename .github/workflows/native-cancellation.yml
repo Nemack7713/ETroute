@@ -40,6 +40,10 @@ jobs:
         run: ETROUTE_BUILD_ONLY=1 bash tools/run_android_jni_validation.sh
       - name: Build validator with Stop controls
         run: bash tools/build_device_validator.sh
+      - name: Require 16 KB ELF and APK alignment
+        run: |
+          python3 tools/verify_elf_alignment.py --profile aar android/build/outputs/aar/android-debug.aar
+          python3 tools/verify_elf_alignment.py --profile device dist/ETroute-Device-Validator-debug.apk
       - uses: actions/upload-artifact@v5
         with:
           name: ETroute-cancellation-validator
