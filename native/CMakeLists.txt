@@ -47,6 +47,12 @@ if(ANDROID)
             etroute_native_supervisor
     )
 
+    # Android NDK r27: align all JNI PT_LOAD segments for 16 KB devices.
+    target_link_options(etroute_native_supervisor_jni PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,-z,common-page-size=16384"
+    )
+
     set_target_properties(etroute_native_supervisor_jni PROPERTIES
         OUTPUT_NAME "etroute_native_supervisor"
     )

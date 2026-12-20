@@ -1,10 +1,10 @@
 name: RuntimePack preflight checks
 on:
   pull_request:
-    paths: ['android/**', '.github/workflows/runtimepack-preflight.yml']
+    paths: ['native/**', 'tools/verify_elf_alignment.py', 'tests/test_elf_alignment.py', 'android/**', '.github/workflows/runtimepack-preflight.yml']
   push:
     branches: [main, feature/runtimepack-preflight-v1]
-    paths: ['android/**', '.github/workflows/runtimepack-preflight.yml']
+    paths: ['native/**', 'tools/verify_elf_alignment.py', 'tests/test_elf_alignment.py', 'android/**', '.github/workflows/runtimepack-preflight.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,6 +28,8 @@ jobs:
         run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.0.12077973'
       - name: Compile Android modules and JNI
         run: ETROUTE_BUILD_ONLY=1 bash tools/run_android_jni_validation.sh
+      - name: Require 16 KB ELF alignment
+        run: python3 tools/verify_elf_alignment.py --profile aar android/build/outputs/aar/android-debug.aar
       - name: Run JVM preflight rejection tests
         run: ./gradlew --no-daemon --console=plain :android:testDebugUnitTest
       - uses: actions/upload-artifact@v5

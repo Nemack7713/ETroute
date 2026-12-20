@@ -1,7 +1,7 @@
 name: Pinned Python RuntimePack candidate
 on:
   pull_request:
-    paths: ['android/**', 'runtimepack/**', 'runtimepack-validator/**', 'tools/runtimepack/**', '.github/workflows/python-runtimepack.yml', 'settings.gradle.kts']
+    paths: ['native/**', 'tools/verify_elf_alignment.py', 'tests/test_elf_alignment.py', 'android/**', 'runtimepack/**', 'runtimepack-validator/**', 'tools/runtimepack/**', '.github/workflows/python-runtimepack.yml', 'settings.gradle.kts']
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +35,11 @@ jobs:
         run: ETROUTE_BUILD_ONLY=1 bash tools/run_android_jni_validation.sh
       - name: Build opt-in preflight APK and feasibility instrumentation
         run: ./gradlew --no-daemon --console=plain -PetrouteRuntimePack=true -PruntimepackBuildDir="$RUNNER_TEMP/etroute-python-candidate" :runtimepack-validator:assembleDebug :runtimepack-validator:assembleDebugAndroidTest :runtimepack-validator:testDebugUnitTest :android:testDebugUnitTest
+      - name: Require 16 KB ELF and APK alignment
+        run: |
+          python3 tools/verify_elf_alignment.py --profile aar android/build/outputs/aar/android-debug.aar
+          python3 tools/verify_elf_alignment.py --profile runtimepack runtimepack-validator/build/outputs/apk/debug/runtimepack-validator-debug.apk
+          python3 tools/verify_elf_alignment.py --profile instrumentation runtimepack-validator/build/outputs/apk/androidTest/debug/runtimepack-validator-debug-androidTest.apk
       - name: Inspect genuine AAR consumer and native contents
         run: |
           python3 - <<'PY'
