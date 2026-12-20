@@ -10,6 +10,16 @@ for test in jni_abi_contract_test native_supervisor_smoke cancellation_test; do
     -I native/include native/src/native_supervisor.cpp "native/tests/$test.cpp" -o "$output/$test"
   "$output/$test"
 done
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "$cxx" -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
+    -I native/include native/src/native_supervisor.cpp native/tests/launch_error_pipe_test.cpp \
+    -Wl,--wrap=write -Wl,--wrap=read -o "$output/launch_error_pipe_test"
+  timeout 15s "$output/launch_error_pipe_test"
+  "$cxx" -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
+    -I native/include native/src/native_supervisor.cpp native/tests/bounded_reap_test.cpp \
+    -Wl,--wrap=write -Wl,--wrap=waitpid -Wl,--wrap=kill -o "$output/bounded_reap_test"
+  timeout 45s "$output/bounded_reap_test"
+fi
 if [[ "${1:-}" == "--jni" ]]; then
   : "${JAVA_HOME:?Set JAVA_HOME to a JDK with JNI headers}"
   "$cxx" -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread -shared -fPIC \
